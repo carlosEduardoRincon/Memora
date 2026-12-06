@@ -27,7 +27,7 @@ Para entender os conceitos e os algoritmos, leia a [pesquisa sobre o Anki](docs/
 
 ```bash
 npm install
-npm run dev        # desenvolvimento em http://localhost:5173
+npm run dev        # desenvolvimento em http://localhost:5180
 npm test           # testes do núcleo (agendador, modelos, busca, importação)
 npm run build      # gera a versão final em dist/
 ```

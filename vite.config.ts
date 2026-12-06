@@ -6,6 +6,6 @@ export default defineConfig({
   base: './',
   plugins: [react()],
   // em desenvolvimento, a API do servidor (npm run dev:server) responde em /api
-  server: { proxy: { '/api': { target: 'http://localhost:8787', changeOrigin: false } } },
+  server: { port: 5180, strictPort: true, proxy: { '/api': { target: 'http://localhost:8787', changeOrigin: false } } },
   test: { environment: 'node' },
 } as any);
