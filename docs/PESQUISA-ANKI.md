@@ -152,7 +152,7 @@ Código: `src/core/scheduler/fsrs.ts`.
 
 ## 8. Diferenças em relação ao Anki
 
-- Os dados ficam no **navegador** (IndexedDB). Não há sincronização em nuvem; use o backup .zip para levar seus dados a outro aparelho.
+- Não existe o AnkiWeb. Em vez dele, o Memora tem seu próprio servidor com **banco SQLite** (veja o README) para guardar e sincronizar seus dados. Sem servidor, ele guarda tudo no IndexedDB do navegador.
 - Não há otimizador de parâmetros do FSRS (os pesos padrão funcionam bem para a maioria; dá para colar pesos otimizados no Anki).
 - Não há suporte a add-ons, LaTeX/MathJax nem oclusão de imagem.
 - A importação de `.apkg` traz o progresso de revisão de forma simplificada (opcional).

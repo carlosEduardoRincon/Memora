@@ -1,28 +1,93 @@
-// Armazenamento de mídia (imagens/áudio) no IndexedDB, referenciada por nome nos campos,
+// Armazenamento de mídia (imagens/áudio), referenciada por nome nos campos,
 // como na pasta collection.media do Anki: <img src="arquivo.jpg">  [sound:audio.mp3]
+//  • Modo local: IndexedDB do navegador.
+//  • Modo servidor: arquivos no banco SQLite do servidor, com cache no IndexedDB (offline).
 import { createStore, get, set, keys, del, entries } from 'idb-keyval';
+import { api, isServerMode } from './api';
 
-const db = createStore('memora-media', 'files');
+const localDb = createStore('memora-media', 'files');
+const cacheDb = createStore('memora-media-srv', 'files');
+const store = () => (isServerMode() ? cacheDb : localDb);
 const urlCache = new Map<string, string>();
+
+/** nomes (e tamanhos) conhecidos no servidor, para evitar sobrescrever arquivos diferentes */
+const known = new Map<string, number>();
+export function setKnownServerMedia(list: { name: string; size: number }[]): void {
+  known.clear();
+  for (const m of list) known.set(m.name, m.size);
+}
+
+// envios ao servidor que ainda não foram concluídos (ex.: arquivo adicionado offline)
+const PENDING_KEY = '__pending_uploads__';
+async function getPending(): Promise<string[]> {
+  return (await get<string[]>(PENDING_KEY, cacheDb)) ?? [];
+}
+async function setPending(list: string[]): Promise<void> {
+  await set(PENDING_KEY, [...new Set(list)], cacheDb);
+}
+
+async function upload(name: string, blob: Blob): Promise<void> {
+  await api('media/' + encodeURIComponent(name), { method: 'PUT', body: blob, headers: { 'Content-Type': blob.type || mimeFor(name) } });
+  known.set(name, blob.size);
+}
+
+/** Reenvia ao servidor os arquivos pendentes */
+export async function flushMediaUploads(): Promise<void> {
+  const pending = await getPending();
+  if (!pending.length) return;
+  const left: string[] = [];
+  for (const name of pending) {
+    const blob = await get<Blob>(name, cacheDb);
+    if (!blob) continue;
+    try { await upload(name, blob); } catch { left.push(name); }
+  }
+  await setPending(left);
+  if (left.length) throw new Error('Alguns arquivos de mídia ainda não foram enviados');
+}
+
+/** Envia ao servidor a mídia que estava só no navegador (migração) */
+export async function uploadLocalMedia(): Promise<number> {
+  let n = 0;
+  for (const [name, blob] of (await entries(localDb)) as [string, Blob][]) {
+    await set(String(name), blob, cacheDb);
+    try { await upload(String(name), blob); n++; } catch { await setPending([...(await getPending()), String(name)]); }
+  }
+  return n;
+}
 
 export async function saveMedia(name: string, blob: Blob, overwrite = false): Promise<string> {
   let final = name.replace(/[\\/:*?"<>|]/g, '_');
   // evita sobrescrever arquivo diferente com mesmo nome
-  const existing = overwrite ? undefined : await get<Blob>(final, db);
-  if (existing && existing.size !== blob.size) {
+  let clash = false;
+  if (!overwrite) {
+    const existing = await get<Blob>(final, store());
+    const size = existing?.size ?? (isServerMode() ? known.get(final) : undefined);
+    clash = size !== undefined && size !== blob.size;
+  }
+  if (clash) {
     const dot = final.lastIndexOf('.');
     const stem = dot > 0 ? final.slice(0, dot) : final;
     const ext = dot > 0 ? final.slice(dot) : '';
     final = `${stem}-${Date.now().toString(36)}${ext}`;
   }
-  await set(final, blob, db);
+  await set(final, blob, store());
   urlCache.delete(final);
+  if (isServerMode()) {
+    try { await upload(final, blob); } catch { await setPending([...(await getPending()), final]); }
+  }
   return final;
 }
 
 export async function mediaUrl(name: string): Promise<string | null> {
   if (urlCache.has(name)) return urlCache.get(name)!;
-  const blob = await get<Blob>(name, db);
+  let blob = await get<Blob>(name, store());
+  if (!blob && isServerMode()) {
+    try {
+      const buf = await api<ArrayBuffer>('media/' + encodeURIComponent(name));
+      blob = new Blob([buf], { type: mimeFor(name) });
+      await set(name, blob, cacheDb);
+    } catch { return null; }
+  }
   if (!blob) return null;
   const url = URL.createObjectURL(blob);
   urlCache.set(name, url);
@@ -30,15 +95,31 @@ export async function mediaUrl(name: string): Promise<string | null> {
 }
 
 export async function listMedia(): Promise<string[]> {
-  return (await keys(db)).map(String);
+  if (isServerMode()) {
+    try { return (await api<{ name: string }[]>('media')).map((m) => m.name); } catch { /* usa o cache */ }
+  }
+  return (await keys(store())).map(String).filter((k) => k !== PENDING_KEY);
 }
 
 export async function allMedia(): Promise<[string, Blob][]> {
-  return (await entries(db)) as [string, Blob][];
+  if (!isServerMode()) return (await entries(localDb)) as [string, Blob][];
+  const out: [string, Blob][] = [];
+  for (const name of await listMedia()) {
+    let blob = await get<Blob>(name, cacheDb);
+    if (!blob) {
+      try {
+        blob = new Blob([await api<ArrayBuffer>('media/' + encodeURIComponent(name))], { type: mimeFor(name) });
+        await set(name, blob, cacheDb);
+      } catch { continue; }
+    }
+    out.push([name, blob]);
+  }
+  return out;
 }
 
 export async function deleteMedia(name: string): Promise<void> {
-  await del(name, db);
+  await del(name, store());
+  if (isServerMode()) { try { await api('media/' + encodeURIComponent(name), { method: 'DELETE' }); known.delete(name); } catch { /* ignore */ } }
   const u = urlCache.get(name);
   if (u) URL.revokeObjectURL(u);
   urlCache.delete(name);
