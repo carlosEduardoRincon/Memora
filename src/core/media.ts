@@ -3,7 +3,8 @@
 //  • Modo local: IndexedDB do navegador.
 //  • Modo servidor: arquivos no banco SQLite do servidor, com cache no IndexedDB (offline).
 import { createStore, get, set, keys, del, entries } from 'idb-keyval';
-import { api, isServerMode } from './api';
+import { isServerMode } from './api';
+import { getRemote } from './remote';
 
 const localDb = createStore('memora-media', 'files');
 const cacheDb = createStore('memora-media-srv', 'files');
@@ -26,9 +27,23 @@ async function setPending(list: string[]): Promise<void> {
   await set(PENDING_KEY, [...new Set(list)], cacheDb);
 }
 
+const remoteMedia = () => {
+  const r = getRemote();
+  if (!r) throw new Error('Sem servidor');
+  return r.media;
+};
+
 async function upload(name: string, blob: Blob): Promise<void> {
-  await api('media/' + encodeURIComponent(name), { method: 'PUT', body: blob, headers: { 'Content-Type': blob.type || mimeFor(name) } });
+  const typed = blob.type ? blob : new Blob([blob], { type: mimeFor(name) });
+  await remoteMedia().put(name, typed);
   known.set(name, blob.size);
+}
+
+/** Apaga a cópia local da mídia do servidor (ao sair da conta) */
+export async function clearMediaCache(): Promise<void> {
+  for (const u of urlCache.values()) URL.revokeObjectURL(u);
+  urlCache.clear();
+  for (const k of await keys(cacheDb)) await del(k, cacheDb);
 }
 
 /** Reenvia ao servidor os arquivos pendentes */
@@ -83,8 +98,8 @@ export async function mediaUrl(name: string): Promise<string | null> {
   let blob = await get<Blob>(name, store());
   if (!blob && isServerMode()) {
     try {
-      const buf = await api<ArrayBuffer>('media/' + encodeURIComponent(name));
-      blob = new Blob([buf], { type: mimeFor(name) });
+      const got = await remoteMedia().get(name);
+      blob = got.type ? got : new Blob([got], { type: mimeFor(name) });
       await set(name, blob, cacheDb);
     } catch { return null; }
   }
@@ -96,7 +111,7 @@ export async function mediaUrl(name: string): Promise<string | null> {
 
 export async function listMedia(): Promise<string[]> {
   if (isServerMode()) {
-    try { return (await api<{ name: string }[]>('media')).map((m) => m.name); } catch { /* usa o cache */ }
+    try { return (await remoteMedia().list()).map((m) => m.name); } catch { /* usa o cache */ }
   }
   return (await keys(store())).map(String).filter((k) => k !== PENDING_KEY);
 }
@@ -108,7 +123,8 @@ export async function allMedia(): Promise<[string, Blob][]> {
     let blob = await get<Blob>(name, cacheDb);
     if (!blob) {
       try {
-        blob = new Blob([await api<ArrayBuffer>('media/' + encodeURIComponent(name))], { type: mimeFor(name) });
+        const got = await remoteMedia().get(name);
+        blob = got.type ? got : new Blob([got], { type: mimeFor(name) });
         await set(name, blob, cacheDb);
       } catch { continue; }
     }
@@ -119,7 +135,7 @@ export async function allMedia(): Promise<[string, Blob][]> {
 
 export async function deleteMedia(name: string): Promise<void> {
   await del(name, store());
-  if (isServerMode()) { try { await api('media/' + encodeURIComponent(name), { method: 'DELETE' }); known.delete(name); } catch { /* ignore */ } }
+  if (isServerMode()) { try { await remoteMedia().remove(name); known.delete(name); } catch { /* ignore */ } }
   const u = urlCache.get(name);
   if (u) URL.revokeObjectURL(u);
   urlCache.delete(name);

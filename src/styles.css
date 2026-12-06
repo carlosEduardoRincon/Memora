@@ -353,3 +353,6 @@ main { padding: 0 16px 40px; }
 .sync-badge.busy span:first-child { display: inline-block; animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (max-width: 760px) { .sync-text { display: none; } .sync-badge { font-size: 1.1rem; padding: 4px 8px; } }
+.ok-msg { color: var(--review); font-size: 0.9rem; }
+.link-btn { border: none; background: none; color: var(--accent); padding: 8px; }
+.link-btn:hover { text-decoration: underline; background: none !important; }

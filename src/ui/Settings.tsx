@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useCollection, mutate, replaceCollection, useStatus, serverInfo, logout, syncNow, localMediaCount } from '../core/store';
-import { api, setToken } from '../core/api';
+import { getRemote } from '../core/remote';
 import { downloadBlob } from '../core/io/backup';
 import { emptyCollection } from '../core/defaults';
 import { addNote, ensureDeck } from '../core/collection';
@@ -41,27 +41,25 @@ function StorageBox() {
     return (
       <section className="box">
         <h2>Armazenamento</h2>
-        <p><b>Modo local:</b> os dados ficam no IndexedDB <i>deste navegador</i>. Para guardá-los num banco de dados SQLite no servidor
-          (acessível do computador e do celular), rode o Memora com o servidor: <code>npm start</code>.</p>
-        <p className="muted small">Ao abrir pelo servidor pela primeira vez, o app oferece enviar os dados que já estão neste navegador.</p>
+        <p><b>Modo local:</b> os dados ficam no IndexedDB <i>deste navegador</i>. Faça backups em Importar → Backup completo.</p>
       </section>
     );
   }
 
+  const remote = getRemote();
   const downloadDb = async () => {
     try {
-      const buf = await api<ArrayBuffer>('backup');
-      downloadBlob(new Blob([buf], { type: 'application/vnd.sqlite3' }), `memora-${new Date().toISOString().slice(0, 10)}.db`);
+      const blob = await remote!.downloadDb!();
+      downloadBlob(blob, `memora-${new Date().toISOString().slice(0, 10)}.db`);
     } catch (e) { toast((e as Error).message, 'error'); }
   };
   const changePassword = async () => {
-    const current = await askText('Senha atual');
-    if (!current) return;
-    const next = await askText('Nova senha', '', 'Mínimo de 6 caracteres. Os outros aparelhos precisarão entrar de novo.');
+    const current = st.authKind === 'password' ? await askText('Senha atual') : '';
+    if (st.authKind === 'password' && !current) return;
+    const next = await askText('Nova senha', '', 'Mínimo de 6 caracteres.');
     if (!next) return;
     try {
-      const r = await api<{ token: string }>('password', { method: 'POST', json: { current, next } });
-      setToken(r.token);
+      await remote!.changePassword(current ?? '', next);
       toast('Senha alterada', 'success');
     } catch (e) { toast((e as Error).message, 'error'); }
   };
@@ -70,7 +68,10 @@ function StorageBox() {
   return (
     <section className="box">
       <h2>Armazenamento</h2>
-      <p><b>Banco de dados no servidor (SQLite).</b> Estado: {stateText}</p>
+      <p>
+        <b>{st.backend === 'supabase' ? 'Banco de dados na nuvem (Supabase)' : 'Banco de dados no servidor (SQLite)'}.</b>{' '}
+        {st.user && <>Conta: <b>{st.user}</b>. </>}Estado: {stateText}
+      </p>
       {info && (
         <table className="small-table">
           <tbody>
@@ -85,10 +86,11 @@ function StorageBox() {
       {localMedia > 0 && <p className="muted small">Há {localMedia} arquivo(s) de mídia antigos guardados só neste navegador.</p>}
       <div className="row-gap" style={{ marginTop: 10 }}>
         <button onClick={() => void syncNow()}>Sincronizar agora</button>
-        <button onClick={downloadDb}>Baixar banco de dados (.db)</button>
+        {remote?.downloadDb && <button onClick={downloadDb}>Baixar banco de dados (.db)</button>}
         <button onClick={changePassword}>Alterar senha</button>
-        <button onClick={async () => { if (await confirmBox('Sair', 'Sair deste aparelho? Seus dados continuam no servidor.')) await logout(); }}>Sair</button>
+        <button onClick={async () => { if (await confirmBox('Sair', 'Sair deste aparelho? Seus dados continuam guardados na nuvem.')) await logout(); }}>Sair</button>
       </div>
+      <p className="muted small">Dica: faça também um backup em Importar → Backup completo de vez em quando.</p>
     </section>
   );
 }
