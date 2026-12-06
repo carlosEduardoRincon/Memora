@@ -1,10 +1,12 @@
 // Service worker simples: rede primeiro, cache como fallback (funciona offline após 1º acesso).
-const CACHE = 'memora-v1';
+const CACHE = 'memora-v2';
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
 self.addEventListener('fetch', (e) => {
   const req = e.request;
-  if (req.method !== 'GET' || new URL(req.url).origin !== self.location.origin) return;
+  const url = new URL(req.url);
+  // nunca guarda respostas da API (dados do servidor): o app mantém a própria cópia local
+  if (req.method !== 'GET' || url.origin !== self.location.origin || url.pathname.includes('/api/')) return;
   e.respondWith(
     fetch(req)
       .then((res) => {

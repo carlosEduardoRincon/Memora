@@ -7,7 +7,11 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "server": "node --disable-warning=ExperimentalWarning server/index.mjs",
+    "start": "npm run build && npm run server",
+    "dev:server": "MEMORA_PORT=8787 node --disable-warning=ExperimentalWarning --watch server/index.mjs",
+    "reset-password": "node --disable-warning=ExperimentalWarning server/reset-password.mjs"
   },
   "dependencies": {
     "dompurify": "^3.2.4",

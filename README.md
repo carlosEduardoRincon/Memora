@@ -27,10 +27,41 @@ Para entender os conceitos e os algoritmos, leia a [pesquisa sobre o Anki](docs/
 
 ```bash
 npm install
-npm run dev        # desenvolvimento em http://localhost:5173
+npm run dev        # desenvolvimento em http://localhost:5180
 npm test           # testes do núcleo (agendador, modelos, busca, importação)
 npm run build      # gera a versão final em dist/
 ```
+
+## Banco de dados (servidor + SQLite)
+
+O Memora tem um **servidor com banco de dados SQLite** que guarda tudo num único arquivo
+(`data/memora.db`): baralhos, notas, cartões, histórico de revisões, configurações e mídia.
+Assim seus dados ficam acessíveis do computador e do celular e são fáceis de copiar.
+
+```bash
+npm install
+npm start            # compila o app e sobe o servidor em http://localhost:8787
+```
+
+- **Primeiro acesso:** abra o endereço e crie uma senha. Cada aparelho novo pede a senha uma vez.
+- **Offline:** cada aparelho guarda uma cópia local. Sem internet você continua estudando e as
+  alterações são enviadas ao servidor quando a conexão volta (o selo no topo mostra o estado).
+- **Vários aparelhos:** as alterações são enviadas de forma incremental. Ao voltar para o app, ele
+  traz o que mudou em outro aparelho.
+- **Migração:** se este navegador já tinha dados do modo local, o app oferece enviá-los ao servidor.
+- **Backup:** Configurações → *Baixar banco de dados (.db)* gera uma cópia consistente do SQLite.
+  Também dá para copiar o arquivo `data/memora.db` com o servidor parado.
+- **Esqueceu a senha?** `npm run reset-password` (no servidor).
+- **Variáveis:** `MEMORA_DB` (arquivo do banco), `MEMORA_PORT` (padrão 8787), `MEMORA_HOST`.
+- **Docker:** `docker build -t memora .` e `docker run -p 8787:8787 -v memora-data:/data memora`.
+- **Desenvolvimento:** `npm run dev:server` e, em outro terminal, `npm run dev`.
+
+Requer Node 22 ou mais novo (usa o SQLite embutido do Node, sem dependências nativas).
+Para acesso pela internet, coloque o servidor atrás de HTTPS (por exemplo, Caddy, Nginx ou o
+proxy da sua hospedagem): a senha trafega a cada login.
+
+Sem servidor (por exemplo, publicado no GitHub Pages), o app continua funcionando em **modo local**,
+guardando os dados no IndexedDB do navegador.
 
 ### Publicar (GitHub Pages)
 
@@ -39,8 +70,8 @@ O workflow `.github/workflows/deploy.yml` publica o app a cada push na `main`. P
 `https://<usuario>.github.io/<repositorio>/`. No celular, abra esse endereço e use
 "Adicionar à tela inicial".
 
-> Seus dados ficam salvos **no navegador** (IndexedDB). Faça backups periódicos em
-> **Importar → Backup completo**. O backup também serve para levar a coleção para outro aparelho.
+> No GitHub Pages não há servidor: os dados ficam salvos **no navegador** (IndexedDB). Faça backups
+> periódicos em **Importar → Backup completo**, ou use o servidor com SQLite descrito acima.
 
 ## Atalhos (tela de estudo)
 
@@ -64,6 +95,8 @@ src/core/            lógica sem interface (testada com Vitest)
   template.ts        motor de modelos {{ }} e cloze
   search.ts          busca no estilo do Anki
   io/                importação (.apkg, texto) e backup
-  store.ts, media.ts persistência no IndexedDB
+  api.ts, store.ts   cliente do servidor, estado e sincronização incremental
+  media.ts           mídia (servidor ou IndexedDB)
 src/ui/              telas em React
+server/              servidor Node + SQLite (db.mjs, app.mjs, testes)
 ```
