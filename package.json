@@ -14,6 +14,7 @@
     "reset-password": "node --disable-warning=ExperimentalWarning server/reset-password.mjs"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.120.0",
     "dompurify": "^3.2.4",
     "fzstd": "^0.1.1",
     "idb-keyval": "^6.2.1",

@@ -7,8 +7,9 @@ import { createStore, get, set, entries } from 'idb-keyval';
 import type { Collection } from './types';
 import { emptyCollection, defaultPreset, builtinNoteTypes } from './defaults';
 import { applyUndo, type UndoEntry } from './collection';
-import { ApiError, api, getToken, isServerMode, probeServer, rememberServerMode, setServerMode, setToken, wasServerMode } from './api';
-import { flushMediaUploads, setKnownServerMedia, uploadLocalMedia } from './media';
+import { ApiError, isServerMode, rememberServerMode, setServerMode } from './api';
+import { KINDS, chooseRemote, getRemote, type Changes, type Kind, type RemoteInfo } from './remote';
+import { clearMediaCache, flushMediaUploads, setKnownServerMedia, uploadLocalMedia } from './media';
 
 const localDb = createStore('memora', 'collection');
 const LOCAL_KEY = 'col';
@@ -65,14 +66,19 @@ export type SyncState = 'local' | 'synced' | 'saving' | 'offline' | 'error';
 
 export interface Status {
   appState: AppState;
+  /** 'local' = IndexedDB do navegador; 'server' = banco na nuvem/servidor */
   mode: 'local' | 'server';
+  backend: 'local' | 'supabase' | 'node';
+  /** como entrar: e-mail + senha (Supabase) ou só a senha (servidor próprio) */
+  authKind: 'email' | 'password';
+  user: string;
   sync: SyncState;
   error: string;
   /** dados locais (de antes do servidor) que podem ser enviados */
   pendingMigration: { cards: number; notes: number } | null;
 }
 
-let status: Status = { appState: 'loading', mode: 'local', sync: 'local', error: '', pendingMigration: null };
+let status: Status = { appState: 'loading', mode: 'local', backend: 'local', authKind: 'password', user: '', sync: 'local', error: '', pendingMigration: null };
 const statusListeners = new Set<() => void>();
 function setStatus(patch: Partial<Status>) {
   const next = { ...status, ...patch };
@@ -91,9 +97,6 @@ export function useStatus(): Status {
 }
 
 // ---------------------------------------------------------------- instantâneo para sincronização incremental
-
-type Kind = 'decks' | 'presets' | 'noteTypes' | 'notes' | 'cards';
-const KINDS: Kind[] = ['decks', 'presets', 'noteTypes', 'notes', 'cards'];
 
 interface Snap {
   decks: Record<string, string>;
@@ -129,13 +132,6 @@ function snapshotOf(c: Collection): Snap {
   return sn;
 }
 
-interface Changes {
-  meta?: ReturnType<typeof metaOf>;
-  extraLimits?: Collection['extraLimits'];
-  upserts: Partial<Record<Kind | 'revlog', unknown[]>>;
-  deletes: Partial<Record<Kind | 'revlog', string[]>>;
-}
-
 function diff(c: Collection, prev: Snap): { changes: Changes; next: Snap; empty: boolean } {
   const next = emptySnap();
   const changes: Changes = { upserts: {}, deletes: {} };
@@ -169,36 +165,7 @@ function diff(c: Collection, prev: Snap): { changes: Changes; next: Snap; empty:
   return { changes, next, empty };
 }
 
-const CHUNK = 3000;
-
-/** Envia as alterações em lotes; retorna a revisão final e se outro aparelho gravou antes */
-async function pushChanges(ch: Changes, baseRev: number): Promise<{ rev: number; behind: boolean }> {
-  type Body = Record<string, unknown>;
-  const bodies: Body[] = [];
-  const first: Body = { baseRev };
-  if (ch.meta) first.meta = ch.meta;
-  if (ch.extraLimits) first.extraLimits = ch.extraLimits;
-  bodies.push(first);
-  const kinds = [...KINDS, 'revlog'] as (Kind | 'revlog')[];
-  for (const k of kinds) {
-    const ups = ch.upserts[k] ?? [];
-    for (let i = 0; i < ups.length; i += CHUNK) bodies.push({ [k]: { upsert: ups.slice(i, i + CHUNK) } });
-    const dels = ch.deletes[k] ?? [];
-    for (let i = 0; i < dels.length; i += CHUNK * 3) bodies.push({ [k]: { delete: dels.slice(i, i + CHUNK * 3) } });
-  }
-  // junta o primeiro lote com o seguinte para economizar uma requisição
-  if (bodies.length > 1 && JSON.stringify(bodies[1]).length < 500_000) Object.assign(bodies[0], bodies.splice(1, 1)[0]);
-  let behind = false;
-  let rev = baseRev;
-  for (let i = 0; i < bodies.length; i++) {
-    const r = await api<{ rev: number; behind: boolean }>('sync', { method: 'POST', json: bodies[i] });
-    if (i === 0) behind = r.behind;
-    rev = r.rev;
-  }
-  return { rev, behind };
-}
-
-// ---------------------------------------------------------------- servidor
+// ---------------------------------------------------------------- backend remoto
 
 let serverRev = 0;
 let snapshot: Snap = emptySnap();
@@ -208,55 +175,99 @@ let syncAgain = false;
 let needsReload = false;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
+interface CacheRecord { col: Collection; snap: Snap; rev: number; owner: string }
+
 async function writeCache() {
   try {
-    await set(CACHE_KEY, { col, snap: snapshot, rev: serverRev }, cacheDb);
+    const owner = getRemote()?.userId() ?? '';
+    await set(CACHE_KEY, { col, snap: snapshot, rev: serverRev, owner } satisfies CacheRecord, cacheDb);
   } catch (e) {
     console.error('Falha ao gravar cópia local', e);
   }
 }
 
-async function loadFromServer(): Promise<void> {
-  const r = await api<{ rev: number; empty: boolean; collection: Collection }>('collection');
-  snapshot = snapshotOf(r.collection); // reflete exatamente o que o servidor tem
-  serverRev = r.rev;
-  col = migrate(r.collection);
+async function readCache(): Promise<CacheRecord | null> {
+  try { return (await get<CacheRecord>(CACHE_KEY, cacheDb)) ?? null; } catch { return null; }
+}
+
+function adoptRemoteState(collection: Collection, rev: number) {
+  snapshot = snapshotOf(collection); // reflete exatamente o que o banco tem
+  serverRev = rev;
+  col = migrate(collection);
   loadedFromServer = true;
   needsReload = false;
   undoStack.length = 0;
-  try { setKnownServerMedia(await api<{ name: string; size: number }[]>('media')); } catch { /* ignore */ }
+}
+
+async function loadFromRemote(): Promise<void> {
+  const remote = getRemote()!;
+  const rev = await remote.getRev();
+  const cache = await readCache();
+  const owner = remote.userId();
+  const sameOwner = !!cache && cache.owner === owner;
   let pending: Status['pendingMigration'] = null;
-  if (r.empty) {
-    try {
-      const local = await get<Collection>(LOCAL_KEY, localDb);
-      const cards = local ? Object.keys(local.cards ?? {}).length : 0;
-      if (local && cards > 0) pending = { cards, notes: Object.keys(local.notes ?? {}).length };
-    } catch { /* ignore */ }
+  let reused = false;
+
+  if (sameOwner && cache) {
+    const dirty = !diff(cache.col, cache.snap).empty;
+    if (cache.rev === rev && rev > 0) {
+      // nada mudou no banco desde a última vez: usa a cópia local (abre na hora)
+      col = migrate(cache.col);
+      snapshot = cache.snap;
+      serverRev = rev;
+      loadedFromServer = true;
+      needsReload = false;
+      undoStack.length = 0;
+      reused = true;
+    } else if (dirty) {
+      // há alterações não enviadas e o banco também mudou: envia primeiro e depois traz o resultado mesclado
+      col = migrate(cache.col);
+      snapshot = cache.snap;
+      serverRev = cache.rev;
+      loadedFromServer = true;
+      needsReload = true;
+      undoStack.length = 0;
+      reused = true;
+    }
+  } else if (cache) {
+    // cópia de outro usuário: descarta (dados e mídia)
+    await clearMediaCache();
+    try { await set(CACHE_KEY, null, cacheDb); } catch { /* ignore */ }
   }
-  rememberServerMode(true);
+
+  if (!reused) {
+    const r = await remote.fetchAll();
+    adoptRemoteState(r.collection, r.rev);
+    if (r.empty) {
+      try {
+        const local = await get<Collection>(LOCAL_KEY, localDb);
+        const cards = local ? Object.keys(local.cards ?? {}).length : 0;
+        if (local && cards > 0) pending = { cards, notes: Object.keys(local.notes ?? {}).length };
+      } catch { /* ignore */ }
+    }
+  }
+  try { setKnownServerMedia(await remote.media.list()); } catch { /* ignore */ }
+  rememberServerMode(remote.kind === 'node');
   setServerMode(true);
-  setStatus({ appState: 'ready', mode: 'server', sync: 'synced', error: '', pendingMigration: pending });
+  setStatus({ appState: 'ready', mode: 'server', backend: remote.kind, user: remote.userLabel(), sync: 'synced', error: '', pendingMigration: pending });
   emit();
   void writeCache();
-  scheduleSave(); // grava no servidor eventuais padrões completados por migrate()
+  scheduleSave(); // grava no banco eventuais padrões completados por migrate()
 }
 
 async function loadFromCache(): Promise<boolean> {
-  try {
-    const c = await get<{ col: Collection; snap: Snap; rev: number }>(CACHE_KEY, cacheDb);
-    if (!c) return false;
-    col = migrate(c.col);
-    snapshot = c.snap;
-    serverRev = c.rev;
-    loadedFromServer = true;
-    setServerMode(true);
-    setStatus({ appState: 'ready', mode: 'server', sync: 'offline', error: '' });
-    emit();
-    scheduleRetry();
-    return true;
-  } catch {
-    return false;
-  }
+  const c = await readCache();
+  if (!c) return false;
+  col = migrate(c.col);
+  snapshot = c.snap;
+  serverRev = c.rev;
+  loadedFromServer = true;
+  setServerMode(true);
+  const remote = getRemote();
+  setStatus({ appState: 'ready', mode: 'server', backend: remote?.kind ?? 'node', user: remote?.userLabel() ?? '', sync: 'offline', error: '' });
+  emit();
+  scheduleRetry();
+  return true;
 }
 
 function scheduleRetry(ms = 20_000) {
@@ -267,23 +278,29 @@ function scheduleRetry(ms = 20_000) {
   }, ms);
 }
 
-/** Envia as alterações pendentes ao servidor (e puxa mudanças de outros aparelhos) */
+/** Envia as alterações pendentes ao banco (e puxa mudanças de outros aparelhos) */
 export async function syncNow(): Promise<void> {
-  if (!isServerMode() || !loadedFromServer || status.appState !== 'ready') return;
+  const remote = getRemote();
+  if (!remote || !isServerMode() || !loadedFromServer || status.appState !== 'ready') return;
   if (syncing) { syncAgain = true; return; }
   syncing = true;
   try {
+    // cópia local aberta offline: confirma a sessão antes de enviar
+    if (status.sync === 'offline') {
+      const st = await remote.status();
+      if (st === 'unreachable') throw new ApiError(0, 'Sem conexão');
+      if (st !== 'ready') throw new ApiError(401, 'Sessão expirada');
+      setStatus({ user: remote.userLabel() });
+    }
     do {
       syncAgain = false;
       const { changes, next, empty } = diff(col, snapshot);
       if (empty) {
-        if (needsReload || (await api<{ rev: number }>('rev')).rev !== serverRev) {
-          await loadFromServer();
-        }
+        if (needsReload || (await remote.getRev()) !== serverRev) await loadFromRemote();
         continue;
       }
       setStatus({ sync: 'saving' });
-      const res = await pushChanges(changes, serverRev);
+      const res = await remote.push(changes, serverRev);
       snapshot = next;
       serverRev = res.rev;
       if (res.behind) needsReload = true; // outro aparelho gravou: traz o resultado já mesclado
@@ -294,7 +311,6 @@ export async function syncNow(): Promise<void> {
     setStatus({ sync: 'synced', error: '' });
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) {
-      setToken('');
       setStatus({ appState: 'needs-login', error: 'Sessão expirada. Entre novamente.' });
     } else if (e instanceof ApiError && e.status === 0) {
       setStatus({ sync: 'offline' });
@@ -309,28 +325,37 @@ export async function syncNow(): Promise<void> {
   }
 }
 
-/** Entra com a senha (ou cria a senha no primeiro acesso) */
-export async function authenticate(kind: 'setup' | 'login', password: string): Promise<void> {
-  const r = await api<{ token: string }>(kind, { method: 'POST', json: { password } });
-  setToken(r.token);
-  if (loadedFromServer) {
+/** Entra (ou cria a conta). Retorna confirmEmail=true se falta confirmar o e-mail. */
+export async function authenticate(kind: 'signin' | 'signup', email: string, password: string): Promise<{ confirmEmail?: boolean }> {
+  const remote = getRemote();
+  if (!remote) throw new Error('Nenhum servidor configurado');
+  if (kind === 'signup') {
+    const r = await remote.signUp(email, password);
+    if (r.confirmEmail) return r;
+  } else {
+    await remote.signIn(email, password);
+  }
+  if (loadedFromServer && status.error) {
     // sessão expirada com alterações ainda não enviadas: envia antes de qualquer recarga
-    setStatus({ appState: 'ready', error: '' });
+    setStatus({ appState: 'ready', error: '', user: remote.userLabel() });
     await syncNow();
   } else {
-    await loadFromServer();
+    loadedFromServer = false;
+    await loadFromRemote();
   }
+  return {};
 }
 
 export async function logout(): Promise<void> {
-  try { await api('logout', { method: 'POST' }); } catch { /* ignore */ }
+  const remote = getRemote();
   await saveNow().catch(() => {});
-  setToken('');
+  await remote?.signOut();
   loadedFromServer = false;
   col = emptyCollection();
   snapshot = emptySnap();
   try { await set(CACHE_KEY, null, cacheDb); } catch { /* ignore */ }
-  setStatus({ appState: 'needs-login', error: '' });
+  await clearMediaCache();
+  setStatus({ appState: 'needs-login', error: '', user: '' });
   emit();
 }
 
@@ -352,21 +377,21 @@ export function declineMigration(): void {
 // ---------------------------------------------------------------- carga e gravação
 
 export async function loadCollection(): Promise<void> {
-  const probe = await probeServer();
-  if (probe === 'unreachable' && wasServerMode()) {
-    if (!(await loadFromCache())) setStatus({ appState: 'unreachable' });
-    return finishBoot();
-  }
-  if (probe && probe !== 'unreachable') {
-    setStatus({ mode: 'server' });
+  const remote = await chooseRemote();
+  if (remote) {
     setServerMode(true);
-    if (!probe.configured) setStatus({ appState: 'needs-setup' });
-    else if (!probe.authed || !getToken()) setStatus({ appState: 'needs-login' });
-    else {
+    setStatus({ mode: 'server', backend: remote.kind, authKind: remote.auth });
+    const st = await remote.status();
+    if (st === 'unreachable') {
+      if (!(await loadFromCache())) setStatus({ appState: 'unreachable' });
+    } else if (st === 'needs-setup' || st === 'needs-login') {
+      setStatus({ appState: st });
+    } else {
       try {
-        await loadFromServer();
+        await loadFromRemote();
       } catch (e) {
-        if (!(await loadFromCache())) setStatus({ appState: 'unreachable', error: (e as Error).message });
+        if (e instanceof ApiError && e.status === 401) setStatus({ appState: 'needs-login' });
+        else if (!(await loadFromCache())) setStatus({ appState: 'unreachable', error: (e as Error).message });
       }
     }
     return finishBoot();
@@ -380,8 +405,7 @@ export async function loadCollection(): Promise<void> {
   } catch (e) {
     console.error('Falha ao carregar coleção', e);
   }
-  try { await navigator.storage?.persist?.(); } catch { /* ignore */ }
-  setStatus({ appState: 'ready', mode: 'local', sync: 'local' });
+  setStatus({ appState: 'ready', mode: 'local', backend: 'local', sync: 'local' });
   emit();
   finishBoot();
 }
@@ -461,8 +485,10 @@ export function useCollection(): Collection {
 }
 
 /** Resumo do banco no servidor (para a tela de configurações) */
-export async function serverInfo() {
-  return api<{ rev: number; decks: number; notes: number; cards: number; revlog: number; media: number }>('info');
+export async function serverInfo(): Promise<RemoteInfo> {
+  const r = getRemote();
+  if (!r) throw new Error('Sem servidor');
+  return r.info();
 }
 
 /** quantidade de arquivos de mídia salvos só no navegador (antes do servidor) */
